@@ -1,0 +1,130 @@
+// PayGuard Prisma Schema
+// Run `npx prisma migrate dev` to apply migrations
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─── Enums ────────────────────────────────────────────────────────────────────
+
+enum PaymentStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+  REFUNDED
+}
+
+enum Currency {
+  USD
+  EUR
+  GBP
+  CAD
+  AUD
+}
+
+enum OutboxEventType {
+  PAYMENT_CREATED
+  PAYMENT_PROCESSING
+  PAYMENT_COMPLETED
+  PAYMENT_FAILED
+  PAYMENT_REFUNDED
+}
+
+enum WebhookDeliveryStatus {
+  PENDING
+  SUCCEEDED
+  FAILED
+  DEAD_LETTER
+}
+
+// ─── Merchant ─────────────────────────────────────────────────────────────────
+
+model Merchant {
+  id             String   @id @default(uuid())
+  name           String
+  apiKey         String   @unique
+  webhookUrl     String?
+  webhookSecret  String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  payments         Payment[]
+  webhookDeliveries WebhookDelivery[]
+
+  @@index([apiKey])
+}
+
+// ─── Payment ──────────────────────────────────────────────────────────────────
+
+model Payment {
+  id              String        @id @default(uuid())
+  idempotencyKey  String        @unique
+  requestHash     String        // SHA-256 of request body — detects body mismatch on replay
+  merchantId      String
+  amount          Int           // in minor units (cents)
+  currency        Currency
+  status          PaymentStatus @default(PENDING)
+  metadata        Json?
+  failureReason   String?
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  merchant      Merchant       @relation(fields: [merchantId], references: [id])
+  outboxEvents  OutboxEvent[]
+
+  @@index([merchantId])
+  @@index([idempotencyKey])
+  @@index([status])
+  @@index([createdAt])
+}
+
+// ─── Outbox ───────────────────────────────────────────────────────────────────
+// Append-only. Never UPDATE or DELETE rows — only set processedAt.
+// Written in the same transaction as the payment state change.
+
+model OutboxEvent {
+  id          String          @id @default(uuid())
+  paymentId   String
+  eventType   OutboxEventType
+  payload     Json            // full event payload snapshot
+  processedAt DateTime?       // null = unprocessed; set by OutboxWorker
+  createdAt   DateTime        @default(now())
+
+  payment           Payment           @relation(fields: [paymentId], references: [id])
+  webhookDeliveries WebhookDelivery[]
+
+  @@index([paymentId])
+  @@index([processedAt])   // OutboxWorker polls WHERE processedAt IS NULL
+  @@index([createdAt])
+}
+
+// ─── Webhook Deliveries ───────────────────────────────────────────────────────
+// One row per (merchant, outbox event). Tracks delivery attempts and backoff.
+
+model WebhookDelivery {
+  id            String                @id @default(uuid())
+  merchantId    String
+  outboxEventId String
+  status        WebhookDeliveryStatus @default(PENDING)
+  payload       Json                  // signed payload sent to merchant URL
+  attempts      Int                   @default(0)
+  maxAttempts   Int                   @default(5)
+  nextRetryAt   DateTime?             // null on first attempt or after SUCCEEDED
+  lastError     String?
+  createdAt     DateTime              @default(now())
+  updatedAt     DateTime              @updatedAt
+
+  merchant    Merchant    @relation(fields: [merchantId], references: [id])
+  outboxEvent OutboxEvent @relation(fields: [outboxEventId], references: [id])
+
+  @@index([merchantId])
+  @@index([outboxEventId])
+  @@index([status, nextRetryAt])  // WebhookDispatcher polls WHERE status=PENDING AND nextRetryAt <= now
+  @@index([createdAt])
+}
